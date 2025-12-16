@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3Dロボットアーム協調シミュレーション（同期速度制御・倍速）</title>
+    <style>
+        /* 背景色はダークテーマを維持し、床を際立たせる */
+        body { margin: 0; overflow: hidden; background-color: #1a1a2e; color: white; font-family: sans-serif; }
+        #info {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            padding: 10px;
+            background: rgba(0, 0, 0, 0.7);
+            border-radius: 4px;
+            user-select: none;
+            z-index: 10;
+        }
+        #speedSlider {
+            cursor: pointer;
+            accent-color: #4cc9f0; /* スライダーの色をアクセントカラーに */
+        }
+    </style>
+    <!-- Three.js CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- OrbitControls (カメラ操作用) -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+</head>
+<body>
+    <div id="info">
+        状態: <span id="status">初期化中...</span><br>
+        コンベア/アーム速度: <span id="speedValue">1.0x</span>
+        <!-- スライダーのmin/maxを0.5から3.0に変更し、操作性を向上 -->
+        <input type="range" id="speedSlider" min="0.5" max="3.0" value="1.0" step="0.1" style="width: 150px;">
+        <br>
+        <small>マウスドラッグで視点移動・ホイールでズーム</small>
+    </div>
+
+    <script>
+        // --- 設定定数 ---
+        const ARM_1_LEN = 12; // 上腕の長さ
+        const ARM_2_LEN = 10; // 前腕の長さ
+        
+        // コンベア C1 (入力)
+        const CONVEYOR_WIDTH = 8;
+        const CONVEYOR_LENGTH = 40;
+        const BASE_CONVEYOR_SPEED = 0.01; // 基準となるコンベアのスクロール速度 (アニメーション用)
+        const CONVEYOR_START_Z = -30; 
+        const CONVEYOR_Y = 2; // ベルトの高さ
+        const CONVEYOR_CENTER_X = -15; 
+
+        // 速度設定
+        const DEFAULT_SPEED_FACTOR = 1.0;
+        let conveyorSpeedFactor = DEFAULT_SPEED_FACTOR;
+
+        // 基準時間 (すべてがこの係数で調整される)
+        // 生産間隔を半分にするため、搬送時間も半分に設定
+        const BASE_TRAVEL_TIME = 2500; // (以前の 5000ms から 2500ms に半減)
+        // 生産間隔に合わせて、アームの基本動作待機時間も半減
+        const BASE_ARM_WAIT_TIME = 400; // (以前の 800ms から 400ms に半減)
+        const GRIPPER_WAIT_TIME = 300; // グリッパー開閉は固定時間
+
+        // ロボットアームの設置位置
+        const ARM_POSITIONS = {
+            R1: { x: CONVEYOR_CENTER_X - CONVEYOR_WIDTH / 2 - 2, y: 0, z: 0 }, 
+            R2: { x: 0, y: 0, z: 0 },   
+            R3: { x: 15, y: 0, z: 0 }    
+        };
+        
+        // 作業座標
+        const PICK_POS_C1 = new THREE.Vector3(CONVEYOR_CENTER_X, CONVEYOR_Y + 2, CONVEYOR_START_Z + CONVEYOR_LENGTH - 10); 
+        const HANDOFF_POS_1 = new THREE.Vector3(-7, CONVEYOR_Y + 2, -5); 
+        const HANDOFF_POS_2 = new THREE.Vector3(7, CONVEYOR_Y + 2, -5); 
+        const FINAL_STACK_POS_BASE = new THREE.Vector3(ARM_POSITIONS.R3.x, 0, 10); 
+        const STACK_OFFSET = 4.2; 
+
+        // --- グローバル変数 ---
+        let scene, camera, renderer, controls;
+        let robots = {}; 
+        let blocks = []; 
+        let conveyorTexture; 
+        let stackHeight = 0;
+        
+        const statusEl = document.getElementById('status');
+        const speedSlider = document.getElementById('speedSlider');
+        const speedValueEl = document.getElementById('speedValue');
+
+
+        init();
+        animate();
+
+        /**
+         * RobotArmの制御ロジックをカプセル化するクラス
+         */
+        function RobotArm(id, x, y, z) {
+            const self = this;
+            self.id = id;
+            self.group = new THREE.Group();
+            self.group.position.set(x, y, z);
+            scene.add(self.group);
+
+            self.homePos = new THREE.Vector3(x, 15, z); 
+            self.targetPos = self.homePos.clone();
+            self.currentPos = self.homePos.clone(); 
+            self.gripperOpen = true;
+            self.gripperGap = 1.0; 
+
+            // (--- ロボットのメッシュ作成部分は省略 ---)
+            const materialYellow = new THREE.MeshStandardMaterial({ color: 0xf4d03f, roughness: 0.3, metalness: 0.8 }); 
+            const materialAccent = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.4 }); 
+            const materialDark = new THREE.MeshStandardMaterial({ color: 0x333333 }); 
+
+            // 1. 土台
+            const baseGeo = new THREE.CylinderGeometry(3, 4, 2, 32);
+            const baseMesh = new THREE.Mesh(baseGeo, materialDark);
+            baseMesh.position.y = 1;
+            baseMesh.castShadow = true;
+            baseMesh.receiveShadow = true;
+            self.group.add(baseMesh);
+
+            // 2. 旋回タレット (Y軸回転)
+            self.turret = new THREE.Group();
+            self.turret.position.y = 2; 
+            self.group.add(self.turret);
+
+            const turretGeo = new THREE.CylinderGeometry(2, 2, 2, 16);
+            const turretMesh = new THREE.Mesh(turretGeo, materialAccent); 
+            turretMesh.position.y = 1; 
+            turretMesh.castShadow = true;
+            self.turret.add(turretMesh);
+
+            // 3. 上腕 (Upper Arm)
+            self.arm1 = new THREE.Group();
+            self.arm1.position.y = 2; 
+            self.turret.add(self.arm1);
+
+            const arm1Geo = new THREE.BoxGeometry(1.5, ARM_1_LEN, 1.5);
+            const arm1Mesh = new THREE.Mesh(arm1Geo, materialYellow); 
+            arm1Mesh.position.y = ARM_1_LEN / 2; 
+            arm1Mesh.castShadow = true;
+            self.arm1.add(arm1Mesh);
+
+            const joint1Geo = new THREE.CylinderGeometry(1.2, 1.2, 2.5, 16);
+            const joint1Mesh = new THREE.Mesh(joint1Geo, materialDark);
+            joint1Mesh.rotation.z = Math.PI / 2;
+            self.arm1.add(joint1Mesh);
+
+            // 4. 前腕 (Forearm)
+            self.arm2 = new THREE.Group();
+            self.arm2.position.y = ARM_1_LEN; 
+            self.arm1.add(self.arm2);
+
+            const arm2Geo = new THREE.BoxGeometry(1.2, ARM_2_LEN, 1.2);
+            const arm2Mesh = new THREE.Mesh(arm2Geo, materialYellow); 
+            arm2Mesh.position.y = ARM_2_LEN / 2;
+            arm2Mesh.castShadow = true;
+            self.arm2.add(arm2Mesh);
+
+            const joint2Mesh = new THREE.Mesh(joint1Geo, materialDark);
+            joint2Mesh.rotation.z = Math.PI / 2;
+            self.arm2.add(joint2Mesh);
+
+            // 5. 手首/ハンド (Wrist)
+            self.wrist = new THREE.Group();
+            self.wrist.position.y = ARM_2_LEN;
+            self.arm2.add(self.wrist);
+
+            const handBaseGeo = new THREE.BoxGeometry(2, 0.5, 3);
+            const handBase = new THREE.Mesh(handBaseGeo, materialDark);
+            self.wrist.add(handBase);
+
+            // クロー (指)
+            self.clawL = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2, 2), materialAccent); 
+            self.clawL.position.set(-0.8, -1, 0);
+            self.wrist.add(self.clawL);
+
+            self.clawR = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2, 2), materialAccent); 
+            self.clawR.position.set(0.8, -1, 0);
+            self.wrist.add(self.clawR);
+            // (--- ロボットのメッシュ作成部分はここまで ---)
+            
+            /** IKソルバー (省略) */
+            self.solveIK = (targetPosGlobal) => {
+                const targetLocal = self.group.worldToLocal(targetPosGlobal.clone());
+                const targetX = targetLocal.x;
+                const targetY = targetLocal.y;
+                const targetZ = targetLocal.z;
+
+                const theta0 = Math.atan2(targetX, targetZ);
+                const hDist = Math.sqrt(targetX*targetX + targetZ*targetZ);
+                const vDist = targetY - 4; // BASE_HEIGHT
+                const dist = Math.sqrt(hDist*hDist + vDist*vDist);
+                
+                const maxReach = ARM_1_LEN + ARM_2_LEN - 0.1;
+                let effHDist = hDist;
+                let effVDist = vDist;
+
+                if (dist > maxReach) {
+                    const ratio = maxReach / dist;
+                    effHDist *= ratio;
+                    effVDist *= ratio;
+                }
+
+                const a = ARM_1_LEN;
+                const b = ARM_2_LEN;
+                const c = Math.sqrt(effHDist*effHDist + effVDist*effVDist);
+
+                let cosElbow = (a*a + b*b - c*c) / (2*a*b);
+                cosElbow = Math.max(-1, Math.min(1, cosElbow));
+                const angleElbowRaw = Math.acos(cosElbow);
+
+                const angleToTarget = Math.atan2(effVDist, effHDist);
+                let cosShoulder = (c*c + a*a - b*b) / (2*c*a);
+                cosShoulder = Math.max(-1, Math.min(1, cosShoulder));
+                const angleShoulderOffset = Math.acos(cosShoulder);
+                
+                const theta1 = (Math.PI / 2) - (angleToTarget + angleShoulderOffset);
+                const theta2 = Math.PI - angleElbowRaw;
+
+                return {
+                    turret: theta0,
+                    arm1: theta1,
+                    arm2: theta2,
+                    wrist: -(theta1 + theta2) 
+                };
+            };
+            
+            /** ターゲット座標を設定 */
+            self.setTarget = (targetVec) => {
+                self.targetPos.copy(targetVec);
+            };
+
+            /** グリッパーの開閉を設定 */
+            self.setGripper = (open) => {
+                self.gripperOpen = open;
+            };
+
+            /** ターゲット位置への移動を待つ (速度係数で調整される) */
+            self.moveTo = async (targetVec, baseWaitMs = BASE_ARM_WAIT_TIME) => { 
+                self.setTarget(targetVec);
+                await wait(baseWaitMs); 
+            };
+
+            /** ブロックを掴む一連の動作 */
+            self.pickUp = async (block, hoistHeight = 10) => {
+                const hoverPos = block.position.clone().setY(block.position.y + hoistHeight);
+                await self.moveTo(hoverPos);
+                
+                const pickPos = block.position.clone();
+                await self.moveTo(pickPos);
+                
+                self.setGripper(false);
+                await wait(GRIPPER_WAIT_TIME); // 掴む動作は固定時間
+                
+                self.wrist.attach(block);
+                
+                await self.moveTo(hoverPos);
+            };
+
+            /** ブロックを解放する一連の動作 */
+            self.dropOff = async (block, dropPos, hoistHeight = 10) => {
+                const hoverPos = dropPos.clone().setY(dropPos.y + hoistHeight);
+                await self.moveTo(hoverPos);
+
+                await self.moveTo(dropPos);
+                
+                self.setGripper(true);
+                await wait(GRIPPER_WAIT_TIME); // 離す動作は固定時間
+                
+                scene.attach(block); 
+
+                block.position.copy(dropPos); 
+                block.rotation.set(0, 0, 0); 
+
+                // 退避 (ホームポジションに戻る)
+                await self.moveTo(self.homePos, 500); 
+            };
+
+            // アニメーションループで呼ばれる更新関数
+            self.update = () => {
+                // 位置のスムージング (Lerp)
+                self.currentPos.lerp(self.targetPos, 0.05); 
+
+                // IK計算と適用
+                const angles = self.solveIK(self.currentPos);
+                self.turret.rotation.y = angles.turret;
+                self.arm1.rotation.x = angles.arm1;
+                self.arm2.rotation.x = angles.arm2;
+                self.wrist.rotation.x = angles.wrist;
+
+                // グリッパーアニメーション
+                const targetGap = self.gripperOpen ? 0.8 : 0.25;
+                self.gripperGap += (targetGap - self.gripperGap) * 0.2;
+                self.clawL.position.x = -self.gripperGap;
+                self.clawR.position.x = self.gripperGap;
+            };
+        }
+
+
+        function init() {
+            // 1. シーン、カメラ、レンダラーのセットアップ (省略)
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x1a1a2e);
+            scene.fog = new THREE.Fog(0x1a1a2e, 20, 100);
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(35, 30, 45);
+            camera.lookAt(0, 10, 0);
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+
+            // 2. コントロールとライティング (省略)
+            if (THREE.OrbitControls) {
+                controls = new THREE.OrbitControls(camera, renderer.domElement);
+                controls.enableDamping = true;
+            }
+            const ambientLight = new THREE.AmbientLight(0x404040, 2.5); scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 2.0); 
+            dirLight.position.set(10, 30, 20); dirLight.castShadow = true;
+            dirLight.shadow.mapSize.width = 2048; dirLight.shadow.mapSize.height = 2048; scene.add(dirLight);
+
+            // 3. オブジェクト生成
+            createEnvironment();
+            createRobots();
+
+            // 4. イベントリスナーと初期化
+            window.addEventListener('resize', onWindowResize, false);
+            speedSlider.addEventListener('input', onSpeedChange);
+            onSpeedChange(); 
+            startLogicLoop();
+        }
+
+        /** スライダー変更時の処理 */
+        function onSpeedChange() {
+            conveyorSpeedFactor = parseFloat(speedSlider.value);
+            speedValueEl.innerText = `${conveyorSpeedFactor.toFixed(1)}x`;
+        }
+
+
+        function createRobots() {
+            robots.R1 = new RobotArm('R1', ARM_POSITIONS.R1.x, ARM_POSITIONS.R1.y, ARM_POSITIONS.R1.z);
+            robots.R2 = new RobotArm('R2', ARM_POSITIONS.R2.x, ARM_POSITIONS.R2.y, ARM_POSITIONS.R2.z);
+            robots.R3 = new RobotArm('R3', ARM_POSITIONS.R3.x, ARM_POSITIONS.R3.y, ARM_POSITIONS.R3.z);
+        }
+
+        /** コンベアベルト用のテクスチャを作成 (省略) */
+        function createConveyorTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64; canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#222222'; ctx.fillRect(0, 0, 64, 64);
+            ctx.fillStyle = '#666666'; ctx.fillRect(0, 0, 64, 32); 
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.wrapS = THREE.RepeatWrapping;
+            texture.wrapT = THREE.RepeatWrapping;
+            texture.repeat.set(1, CONVEYOR_LENGTH / CONVEYOR_WIDTH);
+            return texture;
+        }
+
+        function createEnvironment() {
+            // --- 床とグリッド (省略) ---
+            const planeGeometry = new THREE.PlaneGeometry(100, 100);
+            const planeMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8, metalness: 0.2 });
+            const plane = new THREE.Mesh(planeGeometry, planeMaterial);
+            plane.rotation.x = -Math.PI / 2; plane.receiveShadow = true; scene.add(plane);
+            const gridHelper = new THREE.GridHelper(100, 20, 0x000000, 0x000000); scene.add(gridHelper);
+
+            // --- C1 (入力) コンベアの生成 ---
+            const conveyorGroup1 = new THREE.Group();
+            conveyorGroup1.position.set(CONVEYOR_CENTER_X, 0, CONVEYOR_START_Z + CONVEYOR_LENGTH / 2);
+            scene.add(conveyorGroup1);
+
+            // フレームとベルトのメッシュ生成 (省略)
+            const frameGeo = new THREE.BoxGeometry(CONVEYOR_WIDTH + 1, 2, CONVEYOR_LENGTH);
+            const frameMat = new THREE.MeshStandardMaterial({ color: 0x444444, roughness: 0.5 });
+            const frameMesh1 = new THREE.Mesh(frameGeo, frameMat);
+            frameMesh1.position.y = 1; frameMesh1.castShadow = true; frameMesh1.receiveShadow = true; conveyorGroup1.add(frameMesh1);
+
+            conveyorTexture = createConveyorTexture();
+            const beltGeo = new THREE.PlaneGeometry(CONVEYOR_WIDTH, CONVEYOR_LENGTH);
+            const beltMat = new THREE.MeshBasicMaterial({ map: conveyorTexture, side: THREE.DoubleSide });
+            const beltMesh1 = new THREE.Mesh(beltGeo, beltMat);
+            beltMesh1.rotation.x = -Math.PI / 2; beltMesh1.position.y = CONVEYOR_Y + 0.01; 
+            conveyorGroup1.add(beltMesh1);
+
+
+            // --- 受け渡しマーカー ---
+            const markerGeo = new THREE.CircleGeometry(1.5, 32); 
+            
+            const markerMat1 = new THREE.MeshBasicMaterial({ color: 0x4cc9f0, transparent: true, opacity: 0.6, side: THREE.DoubleSide });
+            const handoffMarker1 = new THREE.Mesh(markerGeo, markerMat1);
+            handoffMarker1.position.copy(HANDOFF_POS_1); handoffMarker1.position.y = 0.05; handoffMarker1.rotation.x = -Math.PI / 2;
+            scene.add(handoffMarker1);
+
+            const markerMat2 = new THREE.MeshBasicMaterial({ color: 0xff00ff, transparent: true, opacity: 0.6, side: THREE.DoubleSide });
+            const handoffMarker2 = new THREE.Mesh(markerGeo, markerMat2);
+            handoffMarker2.position.copy(HANDOFF_POS_2); handoffMarker2.position.y = 0.05; handoffMarker2.rotation.x = -Math.PI / 2;
+            scene.add(handoffMarker2);
+        }
+
+        // --- 共通ユーティリティ ---
+        /**
+         * 基準となる待ち時間(ms)を速度ファクターで調整して待機する
+         */
+        async function wait(baseMs) {
+            const adjustedMs = baseMs / conveyorSpeedFactor;
+            // adjustedMsが非常に小さい場合でも、0より大きいことを保証する
+            const finalWait = Math.max(1, adjustedMs); 
+            return new Promise(resolve => setTimeout(resolve, finalWait));
+        }
+
+        function spawnBlock() {
+            const geometry = new THREE.BoxGeometry(4, 4, 4);
+            const hue = Math.random();
+            const material = new THREE.MeshStandardMaterial({ color: new THREE.Color().setHSL(hue, 0.7, 0.5) });
+            const block = new THREE.Mesh(geometry, material);
+            
+            block.castShadow = true;
+            block.receiveShadow = true;
+            
+            scene.add(block);
+            blocks.push(block);
+            return block;
+        }
+
+        // --- 協調ロジック ---
+        async function startLogicLoop() {
+            while (true) {
+                // 1. ブロック生成
+                statusEl.innerText = "ブロック生成";
+                let block = spawnBlock();
+                
+                // ブロックをC1の奥にセット
+                block.position.set(CONVEYOR_CENTER_X, CONVEYOR_Y + 2, CONVEYOR_START_Z);
+
+                // --- フェーズ 1: C1による搬送とR1のピックアップ準備 ---
+                statusEl.innerText = "C1: 搬送中。R1待機。";
+                
+                // 搬送時間も速度ファクターで調整 (BASE_TRAVEL_TIMEはすでに半分)
+                const travelTime = BASE_TRAVEL_TIME / conveyorSpeedFactor; 
+                const startTime = Date.now();
+                const startZ = block.position.z;
+                const endZ = PICK_POS_C1.z;
+
+                while (Date.now() < startTime + travelTime) {
+                    const elapsed = Date.now() - startTime;
+                    const t = Math.min(1, elapsed / travelTime);
+                    block.position.z = THREE.MathUtils.lerp(startZ, endZ, t);
+                    // アニメーションのフレーム間隔も調整することで、よりスムーズな動きを保証
+                    await wait(16); 
+                }
+                block.position.z = endZ; // 最終位置にスナップ
+                
+                // 2. R1の作業: C1からブロックを掴み、ハンドオフ1へ移動
+                statusEl.innerText = "R1: ピックアップ中";
+                await robots.R1.pickUp(block, 8); 
+
+                statusEl.innerText = "R1: R2へ運搬中";
+                await robots.R1.dropOff(block, HANDOFF_POS_1, 8); 
+                
+                // R1のドロップオフ後の待機時間も半分に (500ms -> 250ms相当)
+                await wait(250); 
+
+                // 3. R2の作業: ハンドオフ1からブロックを掴み、ハンドオフ2へ移動
+                statusEl.innerText = "R2: 受け取り中";
+                await robots.R2.pickUp(block, 8);
+
+                statusEl.innerText = "R2: R3へ運搬中";
+                await robots.R2.dropOff(block, HANDOFF_POS_2, 8); 
+                
+                // R2のドロップオフ後の待機時間も半分に (500ms -> 250ms相当)
+                await wait(250);
+
+                // 4. R3の作業: ハンドオフ2からブロックを掴み、最終スタック位置へ配置
+                statusEl.innerText = "R3: 最終配置中";
+                await robots.R3.pickUp(block, 8);
+                
+                const stackY = FINAL_STACK_POS_BASE.y + STACK_OFFSET * stackHeight + 2; 
+                const finalDropPos = FINAL_STACK_POS_BASE.clone().setY(stackY);
+
+                statusEl.innerText = `R3: スタック (高さ: ${stackHeight + 1})`;
+                await robots.R3.dropOff(block, finalDropPos, 8); 
+                
+                stackHeight++;
+                // R3のドロップオフ後の待機時間も半分に (500ms -> 250ms相当)
+                await wait(250);
+
+                // 5. リセット前の待機位置確認
+                statusEl.innerText = "待機位置へ";
+                // ホームポジションへの移動時間も速度調整される
+                await Promise.all([
+                    robots.R1.moveTo(robots.R1.homePos, 500),
+                    robots.R2.moveTo(robots.R2.homePos, 500),
+                    robots.R3.moveTo(robots.R3.homePos, 500)
+                ]);
+                
+                // リセット判定
+                if (stackHeight >= 5) {
+                    statusEl.innerText = "満杯 - リセット中";
+                    // 待機時間も短縮
+                    await wait(500);
+                    
+                    // ブロックを消去
+                    for(let b of blocks) {
+                        scene.remove(b);
+                        if(b.geometry) b.geometry.dispose();
+                        if(b.material) b.material.dispose();
+                    }
+                    blocks = [];
+                    stackHeight = 0;
+                    await wait(250);
+                }
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // C1 コンベアアニメーション: 基準速度に速度ファクターを乗算して調整
+            if (conveyorTexture) {
+                conveyorTexture.offset.y += BASE_CONVEYOR_SPEED * conveyorSpeedFactor;
+                conveyorTexture.offset.y %= 1; 
+            }
+            
+            // 3台のロボットアームを更新
+            for(const key in robots) {
+                robots[key].update();
+            }
+
+            if (controls) controls.update();
+            renderer.render(scene, camera);
+        }
+    </script>
+</body>
+</html>
+
